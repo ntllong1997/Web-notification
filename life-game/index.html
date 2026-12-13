@@ -1,0 +1,1204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Life Game</title>
+<meta name="claude:search" content="A mobile-first personal task dashboard that turns a year goal into a game: one main quest, monthly boss fights, today's main tasks with sub-task checklists, and daily quests with streaks. You tick off tasks, reorder by dragging, park paused projects, review the day and see a 7-day grid of daily quest completion. Indigo quest banner, lime progress bars, orange streak flames. Also known as a gamified to-do list, habit tracker or quest log.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.5/dist/index.global.js"></script>
+<style type="text/tailwindcss">
+  /* Dark mode follows the viewer: data-theme on <html>, else the OS setting (script below sets .dark). */
+  @custom-variant dark (&:where(.dark, .dark *));
+
+  /* Design tokens. Grays are exactly three: ink, muted, line (+ panel surface). */
+  @theme inline {
+    --font-sans: "Rubik", ui-sans-serif, system-ui, sans-serif;
+    --color-bg: var(--bg);
+    --color-panel: var(--panel);
+    --color-ink: var(--ink);
+    --color-muted: var(--muted);
+    --color-line: var(--line);
+    --color-quest: var(--quest);
+    --color-quest-ink: var(--quest-ink);
+    --color-xp: var(--xp);
+    --color-check: var(--check);
+    --color-streak: var(--streak);
+    --animate-pop: pop 320ms cubic-bezier(.3,1.6,.5,1);
+    --animate-rise: rise 240ms ease-out;
+    --animate-float: float 900ms ease-out forwards;
+    @keyframes pop { 0% { transform: scale(.6) } 60% { transform: scale(1.2) } 100% { transform: scale(1) } }
+    @keyframes rise { from { opacity: 0; transform: translateY(16px) } to { opacity: 1; transform: none } }
+    @keyframes float { 0% { opacity: 0; transform: translateY(0) } 20% { opacity: 1 } 100% { opacity: 0; transform: translateY(-32px) } }
+  }
+  :root {
+    color-scheme: light;
+    --bg: #ffffff; --panel: #f2f3f7; --ink: #12142a; --muted: #6a6e82; --line: #dfe1ea;
+    --quest: #2b2477; --quest-ink: #c9c5f2; --xp: #b8f53a; --check: #4b3fe0; --streak: #ff6a1a;
+  }
+  :root.dark {
+    color-scheme: dark;
+    --bg: #0d0e17; --panel: #171927; --ink: #eceef8; --muted: #8f94ab; --line: #2a2d40;
+    --quest: #231d63; --quest-ink: #a9a3e6; --xp: #b8f53a; --check: #7b71ff; --streak: #ff7a2e;
+  }
+  html, body { height: 100%; }
+  body { margin: 0; overflow-x: clip; -webkit-tap-highlight-color: transparent; }
+  * { min-width: 0; }
+  .check-path { stroke-dasharray: 24; stroke-dashoffset: 24; }
+  .is-done .check-path { stroke-dashoffset: 0; }
+  .is-fresh .check-path { animation: draw 280ms ease-out 80ms backwards; }
+  @keyframes draw { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+    .check-path { stroke-dashoffset: 0; }
+  }
+</style>
+<script>
+  // Resolve the theme: viewer's data-theme wins, else the OS preference.
+  (() => {
+    const root = document.documentElement;
+    const mq = matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const t = root.getAttribute("data-theme");
+      root.classList.toggle("dark", t ? t === "dark" : mq.matches);
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    new MutationObserver(apply).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  })();
+</script>
+</head>
+<body class="bg-bg text-ink font-sans text-base">
+<div id="root">
+  <p class="p-8 text-muted">Loading your quest log…</p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.29.15/babel.min.js"></script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useMemo, useCallback, createContext, useContext } = React;
+
+/* ============================================================
+   DATA LAYER
+   Flat, table-shaped records so each array maps 1:1 to a
+   Supabase table later. Every row has a string id, parent ids
+   and an `order` column. Dates are local "YYYY-MM-DD" strings.
+
+   quests      (id, title, year, status: active|done)
+   bosses      (id, quest_id, title, month "YYYY-MM", status: active|parked|done, order)
+   tasks       (id, boss_id | null, category: boss|shop|life, title, due_date, done, done_date, order)
+   subtasks    (id, task_id, title, done, order)
+   dailies     (id, title, order)
+   daily_logs  (id, daily_id, date)            -- one row per completed day
+   reviews     (id, date, note)
+   ============================================================ */
+
+const STORAGE_KEY = "lifegame:v1";
+const SCHEMA_VERSION = 1;
+
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+const ymd = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const parseYmd = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
+const todayStr = () => ymd(new Date());
+const fmtDay = (s, opts) => parseYmd(s).toLocaleDateString(undefined, opts);
+
+const buildSeed = () => {
+  const today = todayStr();
+  const month = today.slice(0, 7);
+  const questId = uid();
+  const bossId = uid();
+  const [t1, t2, t3] = [uid(), uid(), uid()];
+  const dailies = [
+    { id: uid(), title: "Post 1 POV video for The Moon Tea", order: 0 },
+    { id: uid(), title: "1 hour focused study (PL-300)", order: 1 },
+    { id: uid(), title: "Apply to / reach out for 1 job", order: 2 },
+  ];
+  // Sample history for the past week so streaks and the grid have something to show.
+  const pattern = [[1, 1, 1, 0, 1, 1], [1, 1, 1, 1, 1, 1], [0, 1, 0, 1, 1, 1]];
+  const dailyLogs = [];
+  dailies.forEach((dq, i) =>
+    pattern[i].forEach((hit, j) => {
+      if (hit) dailyLogs.push({ id: uid(), daily_id: dq.id, date: addDays(today, j - 6) });
+    })
+  );
+  const sub = (task_id, title, done, order) => ({ id: uid(), task_id, title, done, order });
+  return {
+    version: SCHEMA_VERSION,
+    sample: true,
+    quests: [{ id: questId, title: "Get a paid tech job with health insurance (Data Center Tech / Data Analyst)", year: Number(today.slice(0, 4)), status: "active" }],
+    bosses: [
+      { id: bossId, quest_id: questId, title: "Build a Power BI dashboard from The Moon Tea sales data", month, status: "active", order: 0 },
+      { id: uid(), quest_id: null, title: "booth-pos app", month: null, status: "parked", order: 1 },
+      { id: uid(), quest_id: null, title: "auto-reply service", month: null, status: "parked", order: 2 },
+      { id: uid(), quest_id: null, title: "inventory app", month: null, status: "parked", order: 3 },
+    ],
+    tasks: [
+      { id: t1, boss_id: bossId, category: "boss", title: "Export sales data from MenuSifu + Supabase", due_date: today, done: false, done_date: null, order: 0 },
+      { id: t2, boss_id: bossId, category: "boss", title: "Finish PL-300 DataCamp modules", due_date: today, done: false, done_date: null, order: 1 },
+      { id: t3, boss_id: bossId, category: "boss", title: "Prepare for MDC Data Centers interview", due_date: addDays(today, 3), done: false, done_date: null, order: 2 },
+    ],
+    subtasks: [
+      sub(t1, "Export last 90 days of orders from MenuSifu (CSV)", true, 0),
+      sub(t1, "Pull orders + items tables from Supabase", false, 1),
+      sub(t1, "Merge both in Power Query", false, 2),
+      sub(t2, "Module 4: Data modeling", true, 0),
+      sub(t2, "Module 5: DAX basics", false, 1),
+      sub(t3, "Research MDC Data Centers sites and roles", false, 0),
+      sub(t3, "Write 3 STAR stories", false, 1),
+      sub(t3, "Review cabling + server hardware basics", false, 2),
+    ],
+    dailies,
+    daily_logs: dailyLogs,
+    reviews: [],
+  };
+};
+
+// Storage adapter: swap load/save for Supabase calls later.
+const storage = {
+  load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      const data = raw ? JSON.parse(raw) : null;
+      return data && data.version === SCHEMA_VERSION ? data : null;
+    } catch { return null; }
+  },
+  save(data) {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch { /* storage unavailable */ }
+  },
+};
+
+/* ---------------- Derived values (never stored) ---------------- */
+
+const byOrder = (a, b) => a.order - b.order;
+
+const taskProgress = (task, subtasks) => {
+  const subs = subtasks.filter((s) => s.task_id === task.id);
+  if (!subs.length) return task.done ? 1 : 0;
+  return subs.filter((s) => s.done).length / subs.length;
+};
+
+const bossProgress = (boss, data) => {
+  if (boss.status === "done") return 1;
+  const tasks = data.tasks.filter((t) => t.boss_id === boss.id);
+  if (!tasks.length) return 0;
+  return tasks.reduce((sum, t) => sum + taskProgress(t, data.subtasks), 0) / tasks.length;
+};
+
+const questProgress = (quest, data) => {
+  const bosses = data.bosses.filter((b) => b.quest_id === quest.id && b.status !== "parked");
+  if (!bosses.length) return 0;
+  return bosses.reduce((sum, b) => sum + bossProgress(b, data), 0) / bosses.length;
+};
+
+const isLogged = (data, dailyId, date) => data.daily_logs.some((l) => l.daily_id === dailyId && l.date === date);
+
+const streakOf = (data, dailyId, today) => {
+  const dates = new Set(data.daily_logs.filter((l) => l.daily_id === dailyId).map((l) => l.date));
+  let day = dates.has(today) ? today : addDays(today, -1); // today not done yet keeps the streak alive
+  let n = 0;
+  while (dates.has(day)) { n += 1; day = addDays(day, -1); }
+  return n;
+};
+
+// Today's main tasks: due today, overdue and unfinished, or finished today.
+const todayTasksOf = (data, today) =>
+  data.tasks
+    .filter((t) => t.due_date && (t.due_date === today || (t.due_date < today && (!t.done || t.done_date === today))))
+    .sort((a, b) => (a.due_date === b.due_date ? a.order - b.order : a.due_date < b.due_date ? -1 : 1));
+
+const pct = (x) => Math.round(x * 100);
+
+/* ---------------- Store (state + actions) ---------------- */
+
+const StoreContext = createContext(null);
+const useStore = () => useContext(StoreContext);
+
+const useLifeStore = (initial) => {
+  const [data, setData] = useState(initial);
+  const [toast, setToast] = useState(null);
+  const undoRef = useRef(null);
+  const toastTimer = useRef(null);
+
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  useEffect(() => { storage.save(data); }, [data]);
+  useEffect(() => { window.claude?.hot?.snapshot?.(() => dataRef.current); }, []);
+
+  const showToast = useCallback((msg, undoable) => {
+    clearTimeout(toastTimer.current);
+    setToast({ msg, undoable, key: uid() });
+    toastTimer.current = setTimeout(() => setToast(null), 5000);
+  }, []);
+
+  // commit(updater, "Deleted task") keeps an undo snapshot when a label is given.
+  const commit = useCallback((updater, undoLabel) => {
+    setData((prev) => {
+      const next = updater(prev);
+      if (undoLabel) undoRef.current = prev;
+      return next;
+    });
+    if (undoLabel) showToast(undoLabel, true);
+  }, [showToast]);
+
+  const undo = useCallback(() => {
+    if (undoRef.current) setData(undoRef.current);
+    undoRef.current = null;
+    setToast(null);
+  }, []);
+
+  return { data, commit, toast, showToast, undo, setData };
+};
+
+/* Generic table helpers */
+const upsert = (rows, row) => (rows.some((r) => r.id === row.id) ? rows.map((r) => (r.id === row.id ? { ...r, ...row } : r)) : [...rows, row]);
+const nextOrder = (rows) => (rows.length ? Math.max(...rows.map((r) => r.order)) + 1 : 0);
+// Reorder a group in place: the group's existing order slots are reassigned, other rows keep theirs.
+const reorderIds = (rows, orderedIds) => {
+  const slots = rows.filter((r) => orderedIds.includes(r.id)).map((r) => r.order).sort((a, b) => a - b);
+  return rows.map((r) => { const i = orderedIds.indexOf(r.id); return i === -1 ? r : { ...r, order: slots[i] }; });
+};
+
+// Keep task.done / done_date in sync with its sub-tasks.
+const syncTask = (data, taskId, today) => {
+  const subs = data.subtasks.filter((s) => s.task_id === taskId);
+  if (!subs.length) return data;
+  const done = subs.every((s) => s.done);
+  return {
+    ...data,
+    tasks: data.tasks.map((t) => (t.id === taskId ? { ...t, done, done_date: done ? t.done_date || today : null } : t)),
+  };
+};
+
+/* ============================================================
+   UI PRIMITIVES
+   Type scale: 24/700 (headings), 16/700, 16/400, 14/400.
+   Spacing: 4, 8, 16, 32 only.
+   ============================================================ */
+
+const Icon = ({ d, className = "size-6" }) => (
+  <svg viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {d.map((p) => <path key={p} d={p} />)}
+  </svg>
+);
+const I = {
+  plus: ["M12 5v14", "M5 12h14"],
+  grip: ["M9 6h.01", "M15 6h.01", "M9 12h.01", "M15 12h.01", "M9 18h.01", "M15 18h.01"],
+  edit: ["M4 20h4L19 9l-4-4L4 16v4z", "M14 6l4 4"],
+  trash: ["M4 7h16", "M10 11v6", "M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"],
+  close: ["M6 6l12 12", "M18 6L6 18"],
+  today: ["M4 6h16v14H4z", "M4 10h16", "M8 3v4", "M16 3v4"],
+  map: ["M9 4L3 6v14l6-2 6 2 6-2V4l-6 2-6-2z", "M9 4v14", "M15 6v14"],
+  week: ["M4 5h4v4H4z", "M10 5h4v4h-4z", "M16 5h4v4h-4z", "M4 11h4v4H4z", "M10 11h4v4h-4z", "M16 11h4v4h-4z"],
+  park: ["M12 3v4", "M12 17v4", "M5 12H3", "M21 12h-2", "M7 7l-1.5-1.5", "M18.5 18.5L17 17", "M7 17l-1.5 1.5", "M18.5 5.5L17 7", "M12 9a3 3 0 100 6 3 3 0 000-6z"],
+  play: ["M7 5l12 7-12 7V5z"],
+  moon: ["M20 14A8 8 0 1110 4a6 6 0 0010 10z"],
+  chevron: ["M9 6l6 6-6 6"],
+  arrow: ["M5 12h14", "M13 6l6 6-6 6"],
+};
+
+const Flame = ({ lit }) => (
+  <svg viewBox="0 0 24 24" className={`size-6 ${lit ? "text-streak" : "text-line"}`} aria-hidden="true">
+    <path fill="currentColor" d="M12 2c1 3.5 5 6 5 11a5 5 0 01-10 0c0-2 1-3.5 2-4.5.2 1.8 1 3 2 3.5-.5-3.5 0-7 1-10z" />
+  </svg>
+);
+
+const Check = ({ done, onToggle, label, size = "md" }) => {
+  const [burst, setBurst] = useState(0);
+  const box = size === "lg" ? "size-8" : "size-6";
+  const handle = () => { if (!done) setBurst((b) => b + 1); onToggle(); };
+  return (
+    <button
+      type="button"
+      onClick={handle}
+      aria-pressed={done}
+      aria-label={`${done ? "Mark not done" : "Mark done"}: ${label}`}
+      className={`relative shrink-0 grid place-items-center size-11 -m-2 rounded-full focus-visible:outline-2 focus-visible:outline-check ${done ? "is-done" : ""} ${done && burst > 0 ? "is-fresh" : ""}`}
+    >
+      <span
+        key={done ? `on${burst}` : "off"}
+        className={`${box} grid place-items-center rounded-lg border-2 transition-colors ${done ? "bg-check border-check text-white" : "border-muted bg-bg"} ${done && burst > 0 ? "motion-safe:animate-pop" : ""}`}
+      >
+        <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+          <path className="check-path" d="M5 12.5l4.5 4.5L19 7.5" />
+        </svg>
+      </span>
+      {burst > 0 && done && (
+        <span key={burst} aria-hidden="true" className="pointer-events-none absolute -top-2 left-8 text-sm text-check font-bold motion-safe:animate-float opacity-0">+1</span>
+      )}
+    </button>
+  );
+};
+
+const Bar = ({ value, onQuest }) => (
+  <div className={`h-2 w-full rounded-full overflow-hidden ${onQuest ? "bg-white/15" : "bg-line"}`} role="progressbar" aria-valuenow={pct(value)} aria-valuemin="0" aria-valuemax="100">
+    <div className="h-full rounded-full bg-xp transition-[width] duration-500 ease-out" style={{ width: `${pct(value)}%` }} />
+  </div>
+);
+
+const IconButton = ({ icon, label, onClick, className = "" }) => (
+  <button type="button" onClick={onClick} aria-label={label} title={label}
+    className={`grid place-items-center size-11 rounded-full text-muted hover:text-ink hover:bg-panel focus-visible:outline-2 focus-visible:outline-check ${className}`}>
+    <Icon d={icon} />
+  </button>
+);
+
+const SectionHead = ({ title, meta, onAdd, addLabel }) => (
+  <div className="flex items-center gap-2 mb-2">
+    <h2 className="text-2xl font-bold flex-1">{title}</h2>
+    {meta && <span className="text-sm text-muted">{meta}</span>}
+    {onAdd && <IconButton icon={I.plus} label={addLabel} onClick={onAdd} className="text-ink" />}
+  </div>
+);
+
+const Empty = ({ children }) => (
+  <p className="rounded-2xl border-2 border-dashed border-line p-4 text-muted">{children}</p>
+);
+
+const PrimaryButton = ({ children, onClick, type = "button", tone = "solid" }) => (
+  <button type={type} onClick={onClick}
+    className={`h-11 px-4 rounded-xl font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-check ${tone === "solid" ? "bg-check text-white" : "bg-panel text-ink"}`}>
+    {children}
+  </button>
+);
+
+const Field = ({ id, label, children }) => (
+  <label htmlFor={id} className="flex flex-col gap-2">
+    <span className="text-sm text-muted">{label}</span>
+    {children}
+  </label>
+);
+const inputCls = "h-11 w-full rounded-xl border-2 border-line bg-bg px-4 text-base text-ink focus:outline-none focus:border-check";
+
+/* ---------------- Bottom sheet ---------------- */
+
+const Sheet = ({ title, onClose, children }) => {
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/50" onClick={onClose}>
+      <div role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg max-h-[90%] overflow-y-auto rounded-t-3xl bg-bg p-4 pb-[max(32px,env(safe-area-inset-bottom))] motion-safe:animate-rise">
+        <div className="flex items-center gap-2 mb-4">
+          <h2 className="text-2xl font-bold flex-1">{title}</h2>
+          <IconButton icon={I.close} label="Close" onClick={onClose} />
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+};
+
+/* ---------------- Drag to reorder (pointer events, works on touch) ---------------- */
+
+const Sortable = ({ items, onReorder, render, className = "flex flex-col gap-2" }) => {
+  const listRef = useRef(null);
+  const drag = useRef(null); // { id, order } — refs so fast pointer events never read stale state
+  const [, rerender] = useState(0);
+  const dragId = drag.current?.id;
+  const ids = drag.current?.order || items.map((i) => i.id);
+  const byId = Object.fromEntries(items.map((i) => [i.id, i]));
+  const shown = ids.map((id) => byId[id]).filter(Boolean);
+
+  const start = (id) => (e) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag.current = { id, order: items.map((i) => i.id) };
+    rerender((n) => n + 1);
+  };
+  const move = (e) => {
+    const d = drag.current;
+    if (!d || !listRef.current) return;
+    const rows = [...listRef.current.children];
+    let target = rows.findIndex((r) => { const b = r.getBoundingClientRect(); return e.clientY < b.top + b.height / 2; });
+    if (target === -1) target = rows.length - 1;
+    if (d.order.indexOf(d.id) === target) return;
+    const next = d.order.filter((x) => x !== d.id);
+    next.splice(target, 0, d.id);
+    drag.current = { ...d, order: next };
+    rerender((n) => n + 1);
+  };
+  const end = () => {
+    const d = drag.current;
+    drag.current = null;
+    if (d && d.order.join() !== items.map((i) => i.id).join()) onReorder(d.order);
+    rerender((n) => n + 1);
+  };
+
+  const handle = (id) => (
+    <button type="button" aria-label="Drag to reorder" title="Drag to reorder"
+      onPointerDown={start(id)} onPointerMove={move} onPointerUp={end} onPointerCancel={end}
+      onKeyDown={(e) => {
+        const idx = ids.indexOf(id);
+        const to = e.key === "ArrowUp" ? idx - 1 : e.key === "ArrowDown" ? idx + 1 : -1;
+        if (to < 0 || to >= ids.length) return;
+        e.preventDefault();
+        const next = ids.filter((x) => x !== id);
+        next.splice(to, 0, id);
+        onReorder(next);
+      }}
+      className="grid place-items-center size-11 -my-2 shrink-0 rounded-full text-muted cursor-grab touch-none focus-visible:outline-2 focus-visible:outline-check">
+      <Icon d={I.grip} className="size-6" />
+    </button>
+  );
+
+  return (
+    <ul ref={listRef} className={className}>
+      {shown.map((item) => (
+        <li key={item.id} className={`transition-shadow ${dragId === item.id ? "relative z-10 shadow-lg rounded-2xl scale-[1.02]" : ""}`}>
+          {render(item, handle(item.id))}
+        </li>
+      ))}
+    </ul>
+  );
+};
+
+/* ============================================================
+   FEATURE COMPONENTS
+   ============================================================ */
+
+/* ---------------- Quest banner ---------------- */
+
+const QuestBanner = ({ today, onEditQuest }) => {
+  const { data } = useStore();
+  const quest = data.quests.find((q) => q.status === "active");
+  const bosses = data.bosses.filter((b) => b.status === "active").sort(byOrder);
+  const qp = quest ? questProgress(quest, data) : 0;
+  return (
+    <header className="bg-quest text-white px-4 pt-[max(32px,env(safe-area-inset-top))] pb-8">
+      <div className="mx-auto max-w-2xl flex flex-col gap-4">
+        <div className="flex items-center gap-2 text-sm text-quest-ink">
+          <span className="flex-1">{fmtDay(today, { weekday: "long", month: "long", day: "numeric" })}</span>
+          <span>Main quest · {quest?.year}</span>
+        </div>
+        {quest ? (
+          <button type="button" onClick={onEditQuest} className="text-left rounded-xl -m-2 p-2 hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-xp">
+            <h1 className="text-2xl font-bold leading-tight">{quest.title}</h1>
+          </button>
+        ) : (
+          <button type="button" onClick={onEditQuest} className="text-left text-2xl font-bold">Set your main quest</button>
+        )}
+        <div className="flex items-center gap-4">
+          <div className="flex-1"><Bar value={qp} onQuest /></div>
+          <span className="font-bold tabular-nums">{pct(qp)}%</span>
+        </div>
+        {bosses.map((b) => {
+          const bp = bossProgress(b, data);
+          return (
+            <div key={b.id} className="rounded-2xl bg-white/10 p-4 flex flex-col gap-2">
+              <div className="flex items-center gap-2 text-sm text-quest-ink">
+                <span className="flex-1">Boss fight · {b.month ? fmtDay(`${b.month}-01`, { month: "long" }) : "this month"}</span>
+                <span>{pct(bp)}%</span>
+              </div>
+              <p className="font-bold">{b.title}</p>
+              <Bar value={bp} onQuest />
+            </div>
+          );
+        })}
+      </div>
+    </header>
+  );
+};
+
+/* ---------------- Main task card ---------------- */
+
+const SubtaskRow = ({ sub, today }) => {
+  const { commit } = useStore();
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(sub.title);
+  const toggle = () => commit((d) => syncTask({ ...d, subtasks: d.subtasks.map((s) => (s.id === sub.id ? { ...s, done: !s.done } : s)) }, sub.task_id, today));
+  const save = () => {
+    const title = text.trim();
+    if (title) commit((d) => ({ ...d, subtasks: d.subtasks.map((s) => (s.id === sub.id ? { ...s, title } : s)) }));
+    else setText(sub.title);
+    setEditing(false);
+  };
+  const remove = () => commit((d) => syncTask({ ...d, subtasks: d.subtasks.filter((s) => s.id !== sub.id) }, sub.task_id, today), "Sub-task deleted");
+  return (
+    <div className="flex items-center gap-4 min-h-11 group">
+      <Check done={sub.done} label={sub.title} onToggle={toggle} />
+      {editing ? (
+        <>
+          <input autoFocus id={`sub-${sub.id}`} value={text} onChange={(e) => setText(e.target.value)}
+            onBlur={(e) => { if (e.relatedTarget?.dataset.del !== sub.id) save(); }}
+            onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") { setText(sub.title); setEditing(false); } }}
+            className={`${inputCls} flex-1`} aria-label="Sub-task title" />
+          <button type="button" data-del={sub.id} onClick={remove} aria-label={`Delete ${sub.title}`} title="Delete"
+            className="grid place-items-center size-11 rounded-full text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-check">
+            <Icon d={I.trash} />
+          </button>
+        </>
+      ) : (
+        <button type="button" onClick={() => setEditing(true)} title="Tap to edit" className={`flex-1 text-left py-2 transition-colors ${sub.done ? "line-through text-muted" : ""}`}>
+          {sub.title}
+        </button>
+      )}
+    </div>
+  );
+};
+
+const AddSubtask = ({ taskId, today }) => {
+  const { commit } = useStore();
+  const [text, setText] = useState("");
+  const add = (e) => {
+    e.preventDefault();
+    const title = text.trim();
+    if (!title) return;
+    commit((d) => {
+      const siblings = d.subtasks.filter((s) => s.task_id === taskId);
+      return syncTask({ ...d, subtasks: [...d.subtasks, { id: uid(), task_id: taskId, title: title.slice(0, 200), done: false, order: nextOrder(siblings) }] }, taskId, today);
+    });
+    setText("");
+  };
+  return (
+    <form onSubmit={add} className="flex items-center gap-2 pl-8">
+      <input id={`add-sub-${taskId}`} value={text} onChange={(e) => setText(e.target.value)} placeholder="Add a sub-task" className={`${inputCls} flex-1`} aria-label="New sub-task" />
+      <IconButton icon={I.plus} label="Add sub-task" onClick={add} />
+    </form>
+  );
+};
+
+const TaskCard = ({ task, today, handle, onEdit }) => {
+  const { data, commit } = useStore();
+  const [open, setOpen] = useState(true);
+  const subs = data.subtasks.filter((s) => s.task_id === task.id).sort(byOrder);
+  const progress = taskProgress(task, data.subtasks);
+  const done = progress === 1;
+  const boss = data.bosses.find((b) => b.id === task.boss_id);
+  const tag = task.category === "boss" ? boss?.title || "Boss fight" : task.category === "shop" ? "Shop" : "Life";
+  const overdue = task.due_date && task.due_date < today && !done;
+
+  const toggle = () => commit((d) => {
+    const hasSubs = d.subtasks.some((s) => s.task_id === task.id);
+    const next = !done;
+    return {
+      ...d,
+      subtasks: hasSubs ? d.subtasks.map((s) => (s.task_id === task.id ? { ...s, done: next } : s)) : d.subtasks,
+      tasks: d.tasks.map((t) => (t.id === task.id ? { ...t, done: next, done_date: next ? today : null } : t)),
+    };
+  });
+  const reorderSubs = (ids) => commit((d) => ({ ...d, subtasks: reorderIds(d.subtasks, ids) }));
+
+  return (
+    <article className={`rounded-2xl bg-panel p-4 flex flex-col gap-4 transition-opacity ${done ? "opacity-70" : ""}`}>
+      <div className="flex items-start gap-4">
+        <div className="pt-1"><Check done={done} label={task.title} onToggle={toggle} size="lg" /></div>
+        <div className="flex-1 flex flex-col gap-2">
+          <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className={`text-left font-bold ${done ? "line-through text-muted" : ""}`}>
+            {task.title}
+          </button>
+          <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
+            <span className="truncate max-w-full">{tag}</span>
+            {overdue && <span className="text-streak">· Overdue from {fmtDay(task.due_date, { month: "short", day: "numeric" })}</span>}
+          </div>
+          <div className="flex items-center gap-4">
+            <div className="flex-1"><Bar value={progress} /></div>
+            <span className="text-sm text-muted tabular-nums">{pct(progress)}%</span>
+          </div>
+        </div>
+        <div className="flex items-center">
+          <IconButton icon={I.edit} label={`Edit ${task.title}`} onClick={() => onEdit(task)} />
+          {handle}
+        </div>
+      </div>
+      {open && (
+        <div className="flex flex-col gap-2">
+          {subs.length > 0 && (
+            <Sortable items={subs} onReorder={reorderSubs} className="flex flex-col"
+              render={(s, h) => <div className="flex items-center gap-2 pl-2"><div className="flex-1"><SubtaskRow sub={s} today={today} /></div>{h}</div>} />
+          )}
+          <AddSubtask taskId={task.id} today={today} />
+        </div>
+      )}
+    </article>
+  );
+};
+
+/* ---------------- Daily quests ---------------- */
+
+const DailyRow = ({ dq, today, handle, onEdit }) => {
+  const { data, commit } = useStore();
+  const done = isLogged(data, dq.id, today);
+  const streak = streakOf(data, dq.id, today);
+  const toggle = () => commit((d) => ({
+    ...d,
+    daily_logs: done
+      ? d.daily_logs.filter((l) => !(l.daily_id === dq.id && l.date === today))
+      : [...d.daily_logs, { id: uid(), daily_id: dq.id, date: today }],
+  }));
+  return (
+    <div className="flex items-center gap-4 rounded-2xl bg-panel px-4 min-h-16 py-2">
+      <Check done={done} label={dq.title} onToggle={toggle} size="lg" />
+      <button type="button" onClick={() => onEdit(dq)} className={`flex-1 text-left py-2 transition-colors ${done ? "line-through text-muted" : ""}`}>{dq.title}</button>
+      <span className="flex items-center gap-1 font-bold tabular-nums" aria-label={`${streak} day streak`} title={`${streak} day streak`}>
+        <Flame lit={streak > 0} />{streak}
+      </span>
+      {handle}
+    </div>
+  );
+};
+
+const DailyList = ({ today, onEdit, onAdd }) => {
+  const { data, commit } = useStore();
+  const dailies = [...data.dailies].sort(byOrder);
+  const doneCount = dailies.filter((dq) => isLogged(data, dq.id, today)).length;
+  return (
+    <section>
+      <SectionHead title="Daily quests" meta={`${doneCount}/${dailies.length}`} onAdd={onAdd} addLabel="Add daily quest" />
+      {dailies.length ? (
+        <Sortable items={dailies} onReorder={(ids) => commit((d) => ({ ...d, dailies: reorderIds(d.dailies, ids) }))}
+          render={(dq, h) => <DailyRow dq={dq} today={today} handle={h} onEdit={onEdit} />} />
+      ) : <Empty>No daily quests yet. Add one habit you want to do every day.</Empty>}
+    </section>
+  );
+};
+
+/* ---------------- Today view ---------------- */
+
+const TodayView = ({ today, openTaskForm, openDailyForm, openReview }) => {
+  const { data, commit } = useStore();
+  const tasks = todayTasksOf(data, today);
+  const doneCount = tasks.filter((t) => taskProgress(t, data.subtasks) === 1).length;
+  return (
+    <div className="flex flex-col gap-8">
+      <section>
+        <SectionHead title="Today's main tasks" meta={`${doneCount}/${tasks.length} · max 3`} onAdd={() => openTaskForm({ due_date: today })} addLabel="Add main task for today" />
+        {tasks.length ? (
+          <Sortable items={tasks} onReorder={(ids) => commit((d) => ({ ...d, tasks: reorderIds(d.tasks, ids) }))}
+            render={(t, h) => <TaskCard task={t} today={today} handle={h} onEdit={openTaskForm} />} />
+        ) : <Empty>Nothing scheduled. Pick up to 3 main tasks from your boss fight.</Empty>}
+      </section>
+      <DailyList today={today} onEdit={openDailyForm} onAdd={() => openDailyForm({})} />
+      <button type="button" onClick={openReview}
+        className="flex items-center justify-center gap-2 h-16 rounded-2xl border-2 border-line font-bold hover:bg-panel focus-visible:outline-2 focus-visible:outline-check">
+        <Icon d={I.moon} /> End-of-day review
+      </button>
+    </div>
+  );
+};
+
+/* ---------------- Quest map view (full hierarchy) ---------------- */
+
+const CompactTask = ({ task, today, handle, onEdit }) => {
+  const { data } = useStore();
+  const p = taskProgress(task, data.subtasks);
+  const subCount = data.subtasks.filter((s) => s.task_id === task.id).length;
+  const due = task.due_date ? (task.due_date === today ? "Today" : fmtDay(task.due_date, { month: "short", day: "numeric" })) : "No date";
+  return (
+    <div className="flex items-center gap-2 rounded-2xl bg-bg px-4 min-h-16 py-2">
+      <button type="button" onClick={() => onEdit(task)} className="flex-1 text-left flex flex-col gap-2 py-2">
+        <span className={p === 1 ? "line-through text-muted" : ""}>{task.title}</span>
+        <span className="flex items-center gap-4">
+          <span className="flex-1"><Bar value={p} /></span>
+          <span className="text-sm text-muted whitespace-nowrap">{due} · {subCount} steps · {pct(p)}%</span>
+        </span>
+      </button>
+      {handle}
+    </div>
+  );
+};
+
+const TaskGroup = ({ tasks, today, onEdit }) => {
+  const { commit } = useStore();
+  if (!tasks.length) return <p className="text-muted px-2">No main tasks yet.</p>;
+  return (
+    <Sortable items={tasks} onReorder={(ids) => commit((d) => ({ ...d, tasks: reorderIds(d.tasks, ids) }))}
+      render={(t, h) => <CompactTask task={t} today={today} handle={h} onEdit={onEdit} />} />
+  );
+};
+
+const BossBlock = ({ boss, today, handle, onEditBoss, openTaskForm }) => {
+  const { data } = useStore();
+  const tasks = data.tasks.filter((t) => t.boss_id === boss.id).sort(byOrder);
+  const p = bossProgress(boss, data);
+  return (
+    <div className="rounded-2xl bg-panel p-4 flex flex-col gap-4">
+      <div className="flex items-start gap-2">
+        <button type="button" onClick={() => onEditBoss(boss)} className="flex-1 text-left flex flex-col gap-2">
+          <span className="text-sm text-muted">Boss fight · {boss.month ? fmtDay(`${boss.month}-01`, { month: "long", year: "numeric" }) : "no month"}{boss.status === "done" ? " · defeated" : ""}</span>
+          <span className="font-bold">{boss.title}</span>
+        </button>
+        {handle}
+      </div>
+      <div className="flex items-center gap-4"><div className="flex-1"><Bar value={p} /></div><span className="font-bold tabular-nums">{pct(p)}%</span></div>
+      <TaskGroup tasks={tasks} today={today} onEdit={openTaskForm} />
+      <button type="button" onClick={() => openTaskForm({ category: "boss", boss_id: boss.id })}
+        className="flex items-center gap-2 h-11 px-2 text-muted hover:text-ink rounded-xl focus-visible:outline-2 focus-visible:outline-check">
+        <Icon d={I.plus} /> Add main task
+      </button>
+    </div>
+  );
+};
+
+const QuestView = ({ today, openTaskForm, openBossForm }) => {
+  const { data, commit } = useStore();
+  const bosses = data.bosses.filter((b) => b.status !== "parked").sort(byOrder);
+  const cats = [["shop", "Shop"], ["life", "Life"]];
+  return (
+    <div className="flex flex-col gap-8">
+      <section>
+        <SectionHead title="Boss fights" onAdd={() => openBossForm({})} addLabel="Add boss fight" />
+        {bosses.length ? (
+          <Sortable items={bosses} onReorder={(ids) => commit((d) => ({ ...d, bosses: reorderIds(d.bosses, ids) }))}
+            className="flex flex-col gap-4"
+            render={(b, h) => <BossBlock boss={b} today={today} handle={h} onEditBoss={openBossForm} openTaskForm={openTaskForm} />} />
+        ) : <Empty>No boss fight yet. Pick one project for this month.</Empty>}
+      </section>
+      {cats.map(([key, label]) => (
+        <section key={key}>
+          <SectionHead title={label} onAdd={() => openTaskForm({ category: key, boss_id: null })} addLabel={`Add ${label} task`} />
+          <div className="rounded-2xl bg-panel p-4">
+            <TaskGroup tasks={data.tasks.filter((t) => t.category === key).sort(byOrder)} today={today} onEdit={openTaskForm} />
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+};
+
+/* ---------------- Week view ---------------- */
+
+const WeekView = ({ today }) => {
+  const { data, commit } = useStore();
+  const days = Array.from({ length: 7 }, (_, i) => addDays(today, i - 6));
+  const dailies = [...data.dailies].sort(byOrder);
+  const toggle = (dqId, date) => commit((d) => ({
+    ...d,
+    daily_logs: isLogged(d, dqId, date)
+      ? d.daily_logs.filter((l) => !(l.daily_id === dqId && l.date === date))
+      : [...d.daily_logs, { id: uid(), daily_id: dqId, date }],
+  }));
+  const dayTotal = (date) => dailies.filter((dq) => isLogged(data, dq.id, date)).length;
+  const weekHits = days.reduce((s, day) => s + dayTotal(day), 0);
+  const possible = dailies.length * 7;
+
+  return (
+    <section className="flex flex-col gap-4">
+      <SectionHead title="This week" meta={`${weekHits}/${possible} done`} />
+      <div className="grid grid-cols-7 gap-2 text-center">
+        {days.map((day) => (
+          <div key={day} className={`flex flex-col gap-1 rounded-xl py-2 ${day === today ? "bg-quest text-white" : ""}`}>
+            <span className={`text-sm ${day === today ? "text-quest-ink" : "text-muted"}`}>{fmtDay(day, { weekday: "short" })}</span>
+            <span className="font-bold">{parseYmd(day).getDate()}</span>
+          </div>
+        ))}
+      </div>
+      {dailies.map((dq) => (
+        <div key={dq.id} className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <span className="flex-1">{dq.title}</span>
+            <span className="flex items-center gap-1 font-bold tabular-nums"><Flame lit={streakOf(data, dq.id, today) > 0} />{streakOf(data, dq.id, today)}</span>
+          </div>
+          <div className="grid grid-cols-7 gap-2">
+            {days.map((day) => {
+              const hit = isLogged(data, dq.id, day);
+              return (
+                <button key={day} type="button" onClick={() => toggle(dq.id, day)} aria-pressed={hit}
+                  aria-label={`${dq.title}, ${fmtDay(day, { weekday: "long" })}: ${hit ? "done" : "not done"}`}
+                  className={`h-11 rounded-xl grid place-items-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-check ${hit ? "bg-check text-white" : "bg-panel text-muted"} ${day === today && !hit ? "border-2 border-check" : ""}`}>
+                  {hit && <svg viewBox="0 0 24 24" className="size-4 motion-safe:animate-pop" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+      <div className="grid grid-cols-7 gap-2 text-center border-t-2 border-line pt-4">
+        {days.map((day) => <span key={day} className="text-sm text-muted tabular-nums">{dayTotal(day)}/{dailies.length}</span>)}
+      </div>
+      {data.sample && <p className="text-sm text-muted">Days before today are sample history. Tap any square to fix a day.</p>}
+    </section>
+  );
+};
+
+/* ---------------- Parked view ---------------- */
+
+const ParkedView = ({ openParkedForm }) => {
+  const { data, commit } = useStore();
+  const parked = data.bosses.filter((b) => b.status === "parked").sort(byOrder);
+  const quest = data.quests.find((q) => q.status === "active");
+  const resume = (b) => commit((d) => ({
+    ...d,
+    bosses: d.bosses.map((x) => (x.id === b.id ? { ...x, status: "active", quest_id: quest?.id || null, month: todayStr().slice(0, 7) } : x)),
+  }), `“${b.title}” is now a boss fight`);
+  return (
+    <section>
+      <SectionHead title="Parked" meta={`${parked.length} frozen`} onAdd={() => openParkedForm({})} addLabel="Park a new idea" />
+      <p className="text-muted mb-4">Ideas you are not working on now. They stay here so they stop pulling at you.</p>
+      {parked.length ? (
+        <Sortable items={parked} onReorder={(ids) => commit((d) => ({ ...d, bosses: reorderIds(d.bosses, ids) }))}
+          render={(b, h) => (
+            <div className="flex items-center gap-2 rounded-2xl bg-panel pl-4 min-h-16 py-2">
+              <button type="button" onClick={() => openParkedForm(b)} className="flex-1 text-left py-2">{b.title}</button>
+              <button type="button" onClick={() => resume(b)} className="flex items-center gap-1 h-11 px-2 rounded-xl text-sm text-check font-bold focus-visible:outline-2 focus-visible:outline-check">
+                <Icon d={I.play} className="size-4" /> Resume
+              </button>
+              {h}
+            </div>
+          )} />
+      ) : <Empty>Nothing parked. Good focus.</Empty>}
+    </section>
+  );
+};
+
+/* ============================================================
+   FORMS (bottom sheets)
+   ============================================================ */
+
+const FormActions = ({ onDelete, deleteLabel }) => (
+  <div className="flex items-center gap-2 pt-4">
+    {onDelete && (
+      <button type="button" onClick={onDelete} className="flex items-center gap-2 h-11 px-2 rounded-xl text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-check">
+        <Icon d={I.trash} /> {deleteLabel}
+      </button>
+    )}
+    <span className="flex-1" />
+    <PrimaryButton type="submit">Save</PrimaryButton>
+  </div>
+);
+
+const TaskForm = ({ initial, today, onClose, requestTodaySlot }) => {
+  const { data, commit } = useStore();
+  const isNew = !initial.id;
+  const activeBosses = data.bosses.filter((b) => b.status === "active").sort(byOrder);
+  const [title, setTitle] = useState(initial.title || "");
+  const [link, setLink] = useState(initial.category && initial.category !== "boss" ? initial.category : initial.boss_id || activeBosses[0]?.id || "life");
+  const [due, setDue] = useState(initial.due_date ?? "");
+
+  const save = (e) => {
+    e.preventDefault();
+    const clean = title.trim().slice(0, 200);
+    if (!clean) return;
+    const category = link === "shop" || link === "life" ? link : "boss";
+    const row = { ...initial, title: clean, category, boss_id: category === "boss" ? link : null, due_date: due || null };
+    const persist = () => {
+      commit((d) => {
+        const base = isNew ? { id: uid(), done: false, done_date: null, order: nextOrder(d.tasks) } : {};
+        return { ...d, tasks: upsert(d.tasks, { ...base, ...row }) };
+      });
+      onClose();
+    };
+    const wasToday = initial.id && initial.due_date === today;
+    if (row.due_date === today && !wasToday) requestTodaySlot(persist);
+    else persist();
+  };
+  const remove = () => {
+    commit((d) => ({ ...d, tasks: d.tasks.filter((t) => t.id !== initial.id), subtasks: d.subtasks.filter((s) => s.task_id !== initial.id) }), "Main task deleted");
+    onClose();
+  };
+  const dueChips = [["Today", today], ["Tomorrow", addDays(today, 1)], ["No date", ""]];
+
+  return (
+    <Sheet title={isNew ? "New main task" : "Edit main task"} onClose={onClose}>
+      <form onSubmit={save} className="flex flex-col gap-4">
+        <Field id="task-title" label="Title">
+          <input id="task-title" autoFocus value={title} onChange={(e) => setTitle(e.target.value)} className={inputCls} maxLength={200} required />
+        </Field>
+        <Field id="task-link" label="Belongs to">
+          <select id="task-link" value={link} onChange={(e) => setLink(e.target.value)} className={inputCls}>
+            {activeBosses.map((b) => <option key={b.id} value={b.id}>Boss fight: {b.title}</option>)}
+            <option value="shop">Shop</option>
+            <option value="life">Life</option>
+          </select>
+        </Field>
+        <Field id="task-due" label="Due">
+          <div className="flex flex-wrap gap-2">
+            {dueChips.map(([label, value]) => (
+              <button key={label} type="button" onClick={() => setDue(value)} aria-pressed={due === value}
+                className={`h-11 px-4 rounded-xl border-2 ${due === value ? "border-check bg-check text-white" : "border-line"}`}>{label}</button>
+            ))}
+            <input id="task-due" type="date" value={due} onChange={(e) => setDue(e.target.value)} className={`${inputCls} w-auto flex-1`} aria-label="Pick a date" />
+          </div>
+        </Field>
+        <FormActions onDelete={isNew ? null : remove} deleteLabel="Delete task" />
+      </form>
+    </Sheet>
+  );
+};
+
+const SimpleForm = ({ title, fieldLabel, initialValue, extra, onSave, onDelete, deleteLabel, onClose }) => {
+  const [value, setValue] = useState(initialValue || "");
+  const submit = (e) => {
+    e.preventDefault();
+    const clean = value.trim().slice(0, 200);
+    if (!clean) return;
+    onSave(clean);
+    onClose();
+  };
+  return (
+    <Sheet title={title} onClose={onClose}>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        <Field id="simple-title" label={fieldLabel}>
+          <input id="simple-title" autoFocus value={value} onChange={(e) => setValue(e.target.value)} className={inputCls} maxLength={200} required />
+        </Field>
+        {extra}
+        <FormActions onDelete={onDelete ? () => { onDelete(); onClose(); } : null} deleteLabel={deleteLabel} />
+      </form>
+    </Sheet>
+  );
+};
+
+const BossForm = ({ initial, onClose }) => {
+  const { data, commit } = useStore();
+  const quest = data.quests.find((q) => q.status === "active");
+  const [month, setMonth] = useState(initial.month || todayStr().slice(0, 7));
+  const isNew = !initial.id;
+  const save = (title) => commit((d) => ({
+    ...d,
+    bosses: upsert(d.bosses, isNew
+      ? { id: uid(), quest_id: quest?.id || null, title, month, status: "active", order: nextOrder(d.bosses) }
+      : { id: initial.id, title, month }),
+  }));
+  const setStatus = (status, msg) => { commit((d) => ({ ...d, bosses: d.bosses.map((b) => (b.id === initial.id ? { ...b, status } : b)) }), msg); onClose(); };
+  const remove = () => commit((d) => {
+    const taskIds = d.tasks.filter((t) => t.boss_id === initial.id).map((t) => t.id);
+    return { ...d, bosses: d.bosses.filter((b) => b.id !== initial.id), tasks: d.tasks.filter((t) => !taskIds.includes(t.id)), subtasks: d.subtasks.filter((s) => !taskIds.includes(s.task_id)) };
+  }, "Boss fight deleted");
+  const extra = (
+    <>
+      <Field id="boss-month" label="Month">
+        <input id="boss-month" type="month" value={month} onChange={(e) => setMonth(e.target.value)} className={inputCls} />
+      </Field>
+      {!isNew && (
+        <div className="flex flex-wrap gap-2">
+          <PrimaryButton tone="soft" onClick={() => setStatus("parked", "Boss fight parked")}>Park it</PrimaryButton>
+          <PrimaryButton tone="soft" onClick={() => setStatus(initial.status === "done" ? "active" : "done", initial.status === "done" ? "Boss fight reopened" : "Boss defeated!")}>
+            {initial.status === "done" ? "Reopen" : "Mark defeated"}
+          </PrimaryButton>
+        </div>
+      )}
+    </>
+  );
+  return <SimpleForm title={isNew ? "New boss fight" : "Edit boss fight"} fieldLabel="Monthly project" initialValue={initial.title} extra={extra}
+    onSave={save} onDelete={isNew ? null : remove} deleteLabel="Delete" onClose={onClose} />;
+};
+
+/* ---------------- Review sheet ---------------- */
+
+const ReviewList = ({ rows, isDone }) => (
+  <ul className="flex flex-col gap-2">
+    {rows.map((r) => (
+      <li key={r.id} className="flex items-center gap-2">
+        <span className={`size-6 shrink-0 grid place-items-center rounded-lg ${isDone ? "bg-check text-white" : "border-2 border-line"}`}>
+          {isDone && <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>}
+        </span>
+        <span className={`flex-1 ${isDone ? "" : "text-muted"}`}>{r.title}</span>
+        <span className="text-sm text-muted">{r.kind}</span>
+      </li>
+    ))}
+  </ul>
+);
+
+const ReviewSheet = ({ today, onClose }) => {
+  const { data, commit } = useStore();
+  const tasks = todayTasksOf(data, today);
+  const dailies = [...data.dailies].sort(byOrder);
+  const items = [
+    ...tasks.map((t) => ({ id: t.id, title: t.title, kind: "Main task", done: taskProgress(t, data.subtasks) === 1 })),
+    ...dailies.map((dq) => ({ id: dq.id, title: dq.title, kind: "Daily quest", done: isLogged(data, dq.id, today) })),
+  ];
+  const done = items.filter((i) => i.done);
+  const notDone = items.filter((i) => !i.done);
+  const unfinishedTasks = tasks.filter((t) => taskProgress(t, data.subtasks) < 1);
+  const existing = data.reviews.find((r) => r.date === today);
+  const [note, setNote] = useState(existing?.note || "");
+
+  const save = (e) => {
+    e.preventDefault();
+    const clean = note.trim().slice(0, 280);
+    commit((d) => ({ ...d, reviews: upsert(d.reviews, { id: existing?.id || uid(), date: today, note: clean }) }));
+    onClose();
+  };
+  const moveToTomorrow = () => {
+    const ids = unfinishedTasks.map((t) => t.id);
+    commit((d) => ({ ...d, tasks: d.tasks.map((t) => (ids.includes(t.id) ? { ...t, due_date: addDays(today, 1) } : t)) }), `${ids.length} moved to tomorrow`);
+  };
+
+  return (
+    <Sheet title="End-of-day review" onClose={onClose}>
+      <form onSubmit={save} className="flex flex-col gap-8">
+        <div className="flex items-baseline gap-2">
+          <span className="text-2xl font-bold tabular-nums">{done.length}/{items.length}</span>
+          <span className="text-muted">done on {fmtDay(today, { weekday: "long" })}</span>
+        </div>
+        <section className="flex flex-col gap-4">
+          <h3 className="font-bold">Done</h3>
+          {done.length ? <ReviewList rows={done} isDone /> : <p className="text-muted">Nothing yet. Tomorrow is a fresh run.</p>}
+        </section>
+        <section className="flex flex-col gap-4">
+          <h3 className="font-bold">Not done</h3>
+          {notDone.length ? <ReviewList rows={notDone} isDone={false} /> : <p className="text-muted">Everything cleared. Clean run!</p>}
+          {unfinishedTasks.length > 0 && (
+            <div><PrimaryButton tone="soft" onClick={moveToTomorrow}>Move {unfinishedTasks.length} unfinished to tomorrow</PrimaryButton></div>
+          )}
+        </section>
+        <Field id="review-note" label="One line about today">
+          <input id="review-note" value={note} onChange={(e) => setNote(e.target.value)} maxLength={280} placeholder="What helped, what got in the way?" className={inputCls} />
+        </Field>
+        <div className="flex justify-end"><PrimaryButton type="submit">Save review</PrimaryButton></div>
+      </form>
+    </Sheet>
+  );
+};
+
+/* ---------------- Over-limit warning ---------------- */
+
+const LimitWarning = ({ onCancel, onConfirm }) => (
+  <Sheet title="That would be task #4" onClose={onCancel}>
+    <div className="flex flex-col gap-4">
+      <p>You already have 3 main tasks today. Three is the limit that keeps today winnable. Swap one out, or schedule this for another day.</p>
+      <div className="flex flex-wrap justify-end gap-2">
+        <PrimaryButton tone="soft" onClick={onConfirm}>Add anyway</PrimaryButton>
+        <PrimaryButton onClick={onCancel}>Keep it to 3</PrimaryButton>
+      </div>
+    </div>
+  </Sheet>
+);
+
+/* ============================================================
+   APP SHELL
+   ============================================================ */
+
+const TABS = [
+  { id: "today", label: "Today", icon: I.today },
+  { id: "quest", label: "Quest map", icon: I.map },
+  { id: "week", label: "Week", icon: I.week },
+  { id: "parked", label: "Parked", icon: I.park },
+];
+const readHash = () => { const h = location.hash.slice(1); return TABS.some((t) => t.id === h) ? h : "today"; };
+
+const useToday = () => {
+  const [today, setToday] = useState(todayStr());
+  useEffect(() => {
+    const tick = () => setToday(todayStr()); // daily quests reset at local midnight
+    const id = setInterval(tick, 30000);
+    document.addEventListener("visibilitychange", tick);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", tick); };
+  }, []);
+  return today;
+};
+
+const Toast = () => {
+  const { toast, undo } = useStore();
+  if (!toast) return null;
+  return (
+    <div key={toast.key} role="status" className="fixed inset-x-0 bottom-[calc(96px+env(safe-area-inset-bottom))] z-50 flex justify-center px-4 pointer-events-none">
+      <div className="pointer-events-auto flex items-center gap-4 rounded-2xl bg-ink text-bg pl-4 pr-2 min-h-11 motion-safe:animate-rise shadow-lg">
+        <span>{toast.msg}</span>
+        {toast.undoable && <button type="button" onClick={undo} className="h-11 px-2 font-bold text-xp">Undo</button>}
+      </div>
+    </div>
+  );
+};
+
+const App = ({ initialData }) => {
+  const store = useLifeStore(initialData);
+  const { data, commit } = store;
+  const today = useToday();
+  const [tab, setTab] = useState(readHash);
+  const [sheet, setSheet] = useState(null); // { kind, initial }
+  const [limitAsk, setLimitAsk] = useState(null); // pending persist fn
+
+  useEffect(() => {
+    const onHash = () => setTab(readHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  const go = (id) => { setTab(id); history.replaceState(null, "", `#${id}`); window.scrollTo({ top: 0 }); };
+
+  const close = useCallback(() => setSheet(null), []);
+  const open = (kind) => (initial = {}) => setSheet({ kind, initial });
+
+  const requestTodaySlot = (persist) => {
+    const count = todayTasksOf(data, today).length;
+    if (count >= 3) setLimitAsk(() => persist);
+    else persist();
+  };
+
+  const quest = data.quests.find((q) => q.status === "active");
+  const saveQuest = (title) => commit((d) => ({
+    ...d,
+    quests: quest
+      ? d.quests.map((q) => (q.id === quest.id ? { ...q, title } : q))
+      : [...d.quests, { id: uid(), title, year: Number(today.slice(0, 4)), status: "active" }],
+  }));
+
+  const renderSheet = () => {
+    if (!sheet) return null;
+    const { kind, initial } = sheet;
+    if (kind === "task") return <TaskForm initial={initial} today={today} onClose={close} requestTodaySlot={requestTodaySlot} />;
+    if (kind === "boss") return <BossForm initial={initial} onClose={close} />;
+    if (kind === "review") return <ReviewSheet today={today} onClose={close} />;
+    if (kind === "quest") return (
+      <SimpleForm title="Main quest" fieldLabel="Your one goal for this year" initialValue={quest?.title} onSave={saveQuest} onClose={close}
+        extra={<p className="text-sm text-muted">Only one main quest is active at a time. Its progress is the average of its boss fights.</p>} />
+    );
+    if (kind === "daily") return (
+      <SimpleForm title={initial.id ? "Edit daily quest" : "New daily quest"} fieldLabel="Every day I will…" initialValue={initial.title} onClose={close}
+        onSave={(title) => commit((d) => ({ ...d, dailies: upsert(d.dailies, initial.id ? { id: initial.id, title } : { id: uid(), title, order: nextOrder(d.dailies) }) }))}
+        onDelete={initial.id ? () => commit((d) => ({ ...d, dailies: d.dailies.filter((x) => x.id !== initial.id), daily_logs: d.daily_logs.filter((l) => l.daily_id !== initial.id) }), "Daily quest deleted") : null}
+        deleteLabel="Delete" />
+    );
+    if (kind === "parked") return (
+      <SimpleForm title={initial.id ? "Edit parked idea" : "Park an idea"} fieldLabel="Project or idea" initialValue={initial.title} onClose={close}
+        onSave={(title) => commit((d) => ({ ...d, bosses: upsert(d.bosses, initial.id ? { id: initial.id, title } : { id: uid(), quest_id: null, title, month: null, status: "parked", order: nextOrder(d.bosses) }) }))}
+        onDelete={initial.id ? () => commit((d) => ({ ...d, bosses: d.bosses.filter((b) => b.id !== initial.id) }), "Parked idea deleted") : null}
+        deleteLabel="Delete" />
+    );
+    return null;
+  };
+
+  return (
+    <StoreContext.Provider value={store}>
+      <div className="min-h-full pb-32">
+        <QuestBanner today={today} onEditQuest={() => open("quest")()} />
+        <main className="mx-auto max-w-2xl px-4 py-8">
+          {tab === "today" && <TodayView today={today} openTaskForm={open("task")} openDailyForm={open("daily")} openReview={() => open("review")()} />}
+          {tab === "quest" && <QuestView today={today} openTaskForm={open("task")} openBossForm={open("boss")} />}
+          {tab === "week" && <WeekView today={today} />}
+          {tab === "parked" && <ParkedView openParkedForm={open("parked")} />}
+        </main>
+      </div>
+
+      <nav className="fixed bottom-0 inset-x-0 z-30 border-t-2 border-line bg-bg pb-[env(safe-area-inset-bottom)]" aria-label="Views">
+        <ul className="mx-auto max-w-2xl grid grid-cols-4">
+          {TABS.map((t) => (
+            <li key={t.id}>
+              <button type="button" onClick={() => go(t.id)} aria-current={tab === t.id ? "page" : undefined}
+                className={`w-full h-16 flex flex-col items-center justify-center gap-1 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-check ${tab === t.id ? "text-check" : "text-muted"}`}>
+                <Icon d={t.icon} />
+                {t.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </nav>
+
+      {renderSheet()}
+      {limitAsk && <LimitWarning onCancel={() => setLimitAsk(null)} onConfirm={() => { limitAsk(); setLimitAsk(null); }} />}
+      <Toast />
+    </StoreContext.Provider>
+  );
+};
+
+/* ---------------- Boot ---------------- */
+{
+  const start = (hot) => {
+    const fromHot = hot && hot.version === SCHEMA_VERSION ? hot : null;
+    const initialData = fromHot || storage.load() || buildSeed();
+    ReactDOM.createRoot(document.getElementById("root")).render(<App initialData={initialData} />);
+  };
+  window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
+}
+</script>
+</body>
+</html>
